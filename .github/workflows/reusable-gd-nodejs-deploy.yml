@@ -154,6 +154,11 @@ jobs:
           workdir="$(mktemp -d)"
           trap 'rm -rf "$workdir"' EXIT
 
+          # Keep the token out of curl's argv (visible in the process list):
+          # curl reads the header from this file instead. printf is a bash
+          # builtin, so the token never reaches a command line here either.
+          (umask 077 && printf 'Authorization: Bearer %s\n' "$GODADDY_PAT" >"$workdir/auth")
+
           output() { echo "$1=$2" >>"$GITHUB_OUTPUT"; }
           output published false
 
@@ -166,7 +171,7 @@ jobs:
             local attempt status body_file="$workdir/body"
             for attempt in 1 2 3 4 5; do
               status="$(curl -sS --connect-timeout 20 --max-time 300 -o "$body_file" -D "$workdir/headers" -w '%{http_code}' -X "$method" \
-                -H "Authorization: Bearer $GODADDY_PAT" \
+                -H @"$workdir/auth" \
                 -H "Accept: application/json" \
                 "$@" "$API$path")" || status="000"
               case "$status" in
