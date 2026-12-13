@@ -43,7 +43,7 @@ permissions:
 
 jobs:
   deploy:
-    uses: DrewAPicture/godaddy-nodejs-cicd-actions/.github/workflows/reusable-gd-nodejs-deploy.yml@<full commit SHA> # vX.Y.Z
+    uses: DrewAPicture/godaddy-nodejs-cicd-actions/.github/workflows/reusable-gd-nodejs-deploy.yml@<full commit SHA> # X.Y.Z
     permissions:
       contents: read
     with:
@@ -105,7 +105,7 @@ Set `concurrency-group` to share one lock with other workflows (for example, a d
 
 ### Versioning
 
-Releases are exact semver tags (`v1.0.0`, `v1.1.0`, ...). There is no moving `v1` tag. Pin the workflow to the **full commit SHA** of a release tag, with the tag in a comment, as in the usage example. A pinned SHA can't change under you, and Dependabot's `github-actions` updates can propose new releases.
+Releases are exact semver tags with no `v` prefix (`1.0.0`, `1.1.0`, ...). There is no moving major tag. Pin the workflow to the **full commit SHA** of a release tag, with the tag in a comment, as in the usage example. A pinned SHA can't change under you, and Dependabot's `github-actions` updates can propose new releases.
 
 ## License
 

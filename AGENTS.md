@@ -18,4 +18,4 @@ Agent-facing context for `godaddy-nodejs-cicd-actions`: reusable GitHub Actions 
 
 ## Releasing
 
-Releases are exact semver tags (`v1.0.0`), each with a GitHub release. There are no moving major tags (`v1`). Callers pin the full commit SHA of a release tag.
+Releases are exact semver tags with no `v` prefix (`1.0.0`), each with a GitHub release. There are no moving major tags (`1` or `v1`). Callers pin the full commit SHA of a release tag.
