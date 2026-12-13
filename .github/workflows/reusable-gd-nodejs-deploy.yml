@@ -1,0 +1,347 @@
+name: GoDaddy Node.js deploy
+
+# Reusable workflow: deploys a commit of the calling repository to a GoDaddy
+# Node.js Hosting app through the Hosting API. It does what the two buttons in
+# the hosting panel do:
+#   1. "Update preview": upload a zip of the source to the app's preview.
+#   2. "Publish to live": promote preview to the live environment.
+#
+# See README.md for the inputs, the token's scopes and a caller example.
+# API docs: https://developer.godaddy.com/en/docs/api-users/hosting/workflows/deploy-nodejs-app
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: "preview: upload to preview only. publish-preview: publish what is already in preview, no upload. preview-and-publish: upload, then publish."
+        type: string
+        default: preview-and-publish
+      environment:
+        description: "GitHub environment (in the calling repository) the job runs in. It should hold the GODADDY_PAT secret and limit which branches can deploy."
+        type: string
+        default: production
+      app-id:
+        description: "Hosting app ID. When empty, the account's only Node.js app is used; with several apps it must be set."
+        type: string
+        default: ""
+      ref:
+        description: "Commit SHA or branch of the calling repository to deploy. Defaults to the commit that triggered the caller."
+        type: string
+        default: ""
+      require-branch-tip:
+        description: "Branch name. When set, refuse to deploy unless the checked-out commit is still that branch's tip, so a re-run of an old run can't put an older commit back on live."
+        type: string
+        default: ""
+      working-dir:
+        description: "Folder of the repository to deploy, relative to its root. Use it when the app isn't at the root."
+        type: string
+        default: "."
+      exclude-paths:
+        description: "Space-separated paths, relative to working-dir, left out of the uploaded zip."
+        type: string
+        default: ".github .claude"
+      timeout:
+        description: "Job timeout, in minutes."
+        type: number
+        default: 40
+      concurrency-group:
+        description: "Concurrency group for the deploy job. Defaults to one group per repository and app-id input, so deploys to the same app queue instead of racing. Set the same value in every workflow of this repository that deploys to one app (GitHub concurrency groups don't reach across repositories). Don't reuse this name for a concurrency group in the calling workflow."
+        type: string
+        default: ""
+    secrets:
+      GODADDY_PAT:
+        description: "GoDaddy Personal Access Token with hosting.application:read, hosting.source:read, hosting.source:write and hosting.deployment:execute."
+        required: true
+    outputs:
+      app-id:
+        description: "The app that was deployed to."
+        value: ${{ jobs.deploy.outputs.app-id }}
+      deployed-sha:
+        description: "The commit uploaded to preview. Empty in publish-preview mode."
+        value: ${{ jobs.deploy.outputs.deployed-sha }}
+      import-id:
+        description: "ID of the preview upload. Empty in publish-preview mode."
+        value: ${{ jobs.deploy.outputs.import-id }}
+      deployment-id:
+        description: "ID of the publish to live. Empty in preview mode."
+        value: ${{ jobs.deploy.outputs.deployment-id }}
+      published:
+        description: "true when preview was published to live."
+        value: ${{ jobs.deploy.outputs.published }}
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+    concurrency:
+      group: ${{ inputs.concurrency-group || format('gd-nodejs-deploy-{0}-{1}', github.repository, inputs.app-id || 'auto') }}
+      cancel-in-progress: false
+    timeout-minutes: ${{ inputs.timeout }}
+    outputs:
+      app-id: ${{ steps.deploy.outputs.app-id }}
+      deployed-sha: ${{ steps.deploy.outputs.deployed-sha }}
+      import-id: ${{ steps.deploy.outputs.import-id }}
+      deployment-id: ${{ steps.deploy.outputs.deployment-id }}
+      published: ${{ steps.deploy.outputs.published }}
+    steps:
+      # A secret the caller didn't pass (or that isn't set in the environment)
+      # arrives as an empty string without any error, so check it up front.
+      - name: Check inputs
+        env:
+          GODADDY_PAT: ${{ secrets.GODADDY_PAT }}
+          MODE: ${{ inputs.mode }}
+          WORKING_DIR: ${{ inputs.working-dir }}
+          ENVIRONMENT: ${{ inputs.environment }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$MODE" in
+            preview|publish-preview|preview-and-publish) ;;
+            *) echo "::error::mode must be preview, publish-preview or preview-and-publish (got '$MODE')" >&2; exit 1 ;;
+          esac
+          if [[ -z "$GODADDY_PAT" ]]; then
+            echo "::error::GODADDY_PAT is empty. Add it as a secret in the '$ENVIRONMENT' environment and pass it to this workflow by name under 'secrets:' in the calling job (see README)." >&2
+            exit 1
+          fi
+          if [[ "$WORKING_DIR" == /* || "/$WORKING_DIR/" == */../* ]]; then
+            echo "::error::working-dir must be a path inside the repository (got '$WORKING_DIR')" >&2
+            exit 1
+          fi
+
+      - name: Checkout
+        if: inputs.mode != 'publish-preview'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      - name: Check the commit is still the branch tip
+        if: inputs.mode != 'publish-preview' && inputs.require-branch-tip != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ inputs.require-branch-tip }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          head="$(git rev-parse HEAD)"
+          tip="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$BRANCH" --jq .object.sha)" || tip=""
+          if [[ "$tip" != "$head" ]]; then
+            echo "::error::$BRANCH is now at ${tip:-unknown}, not $head; not deploying an older commit. Run the deploy again for $BRANCH's tip." >&2
+            exit 1
+          fi
+
+      - name: Deploy
+        id: deploy
+        env:
+          GODADDY_PAT: ${{ secrets.GODADDY_PAT }}
+          GODADDY_APP_ID: ${{ inputs.app-id }}
+          MODE: ${{ inputs.mode }}
+          WORKING_DIR: ${{ inputs.working-dir }}
+          EXCLUDE_PATHS: ${{ inputs.exclude-paths }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          API="https://api.godaddy.com/v1/hosting"
+          POLL_SECONDS=10  # stays under the 10 requests/minute low end of the rate limit
+          POLL_TIMEOUT_SECONDS=900
+
+          workdir="$(mktemp -d)"
+          trap 'rm -rf "$workdir"' EXIT
+
+          # Keep the token out of curl's argv (visible in the process list):
+          # curl reads the header from this file instead. printf is a bash
+          # builtin, so the token never reaches a command line here either.
+          (umask 077 && printf 'Authorization: Bearer %s\n' "$GODADDY_PAT" >"$workdir/auth")
+
+          output() { echo "$1=$2" >>"$GITHUB_OUTPUT"; }
+          output published false
+
+          # api METHOD PATH [extra curl args...]
+          # Prints the response body and keeps the headers in $workdir/headers.
+          # Retries on 429, 5xx and network errors (and 404 when RETRY_404=1,
+          # for a job that was just created), fails on any other non-2xx.
+          api() {
+            local method="$1" path="$2"; shift 2
+            local attempt status body_file="$workdir/body"
+            for attempt in 1 2 3 4 5; do
+              status="$(curl -sS --connect-timeout 20 --max-time 300 -o "$body_file" -D "$workdir/headers" -w '%{http_code}' -X "$method" \
+                -H @"$workdir/auth" \
+                -H "Accept: application/json" \
+                "$@" "$API$path")" || status="000"
+              case "$status" in
+                2??) cat "$body_file"; return 0 ;;
+                429|5??|000|404)
+                  if [[ "$status" == "404" && "${RETRY_404:-}" != "1" ]]; then
+                    echo "::error::$method $path returned 404" >&2
+                    cat "$body_file" >&2; echo >&2
+                    return 1
+                  fi
+                  (( attempt == 5 )) && break
+                  echo "::warning::$method $path returned $status (attempt $attempt), retrying" >&2
+                  sleep $((attempt * 10)) ;;
+                *)
+                  echo "::error::$method $path returned $status" >&2
+                  cat "$body_file" >&2; echo >&2
+                  return 1 ;;
+              esac
+            done
+            echo "::error::$method $path kept failing; giving up" >&2
+            cat "$body_file" >&2; echo >&2
+            return 1
+          }
+
+          # extract_id FIELD: pull the new job's id out of the last api call's
+          # 202 response. Try the job-specific FIELD (importId or deploymentId)
+          # first, so a wrapper's own id isn't picked, then the likely generic
+          # names (string or number), then the links[rel=self] URL, then the
+          # Location header.
+          extract_id() {
+            local field="$1" id
+            id="$(jq -r --arg f "$field" '
+              objects
+              | [ .[$f], .id, .operationId,
+                  ((.links // [])[]? | objects | select(.rel == "self") | .href | strings | split("/") | last) ]
+              | map(select(type == "string" or type == "number") | tostring | select(. != ""))
+              | first // empty' 2>/dev/null)" || id=""
+            if [[ -z "$id" ]]; then
+              id="$(tr -d '\r' <"$workdir/headers" | sed -n 's/^[Ll]ocation:[[:space:]]*//p' | tail -n1)"
+              id="${id%%\?*}"; id="${id%/}"; id="${id##*/}"
+            fi
+            printf '%s' "$id"
+          }
+
+          # wait_for PATH LABEL: poll until status is COMPLETED, fail on FAILED
+          # or timeout.
+          wait_for() {
+            local path="$1" label="$2" waited=0 body status
+            while :; do
+              body="$(RETRY_404=1 api GET "$path")"
+              status="$(jq -r '.status // empty' <<<"$body" 2>/dev/null)" || status=""
+              echo "$label: ${status:-unknown}"
+              case "${status^^}" in
+                COMPLETED|SUCCEEDED|SUCCESS) return 0 ;;
+                FAILED|ERROR|CANCELLED|CANCELED)
+                  echo "::error::$label $status" >&2
+                  jq . <<<"$body" >&2 || echo "$body" >&2
+                  return 1 ;;
+              esac
+              if (( waited >= POLL_TIMEOUT_SECONDS )); then
+                echo "::error::$label still ${status:-unknown} after ${POLL_TIMEOUT_SECONDS}s" >&2
+                jq . <<<"$body" >&2 || echo "$body" >&2
+                return 1
+              fi
+              sleep "$POLL_SECONDS"
+              waited=$((waited + POLL_SECONDS))
+            done
+          }
+
+          # 1. Find the app.
+          app_id="${GODADDY_APP_ID:-}"
+          if [[ -z "$app_id" ]]; then
+            apps="$(api GET "/apps?appType=NODEJS")"
+            # The list may be a bare array or wrapped in an object.
+            list='if type == "array" then . else (.items // .apps // .data // []) end'
+            count="$(jq "$list | length" <<<"$apps")"
+            if [[ "$count" != "1" ]]; then
+              echo "::error::Found $count Node.js apps; set the app-id input to pick one." >&2
+              jq -r "$list | .[] | \"  \\(.id)  \\(.name // \"\")\"" <<<"$apps" >&2 || true
+              exit 1
+            fi
+            app_id="$(jq -r "$list | .[0] | (.id // .appId // empty) | tostring" <<<"$apps")"
+            if [[ -z "$app_id" ]]; then
+              echo "::error::Couldn't find the app id in the apps list; set the app-id input." >&2
+              jq . <<<"$apps" >&2 || echo "$apps" >&2
+              exit 1
+            fi
+          fi
+          echo "App: $app_id"
+          output app-id "$app_id"
+
+          # 2. Zip the source and upload it to preview. git archive only
+          #    includes tracked files, so .env and node_modules never go in;
+          #    the platform runs npm install itself.
+          update_preview() {
+            local zip="$workdir/source.zip" import import_id dir sha
+            local -a pathspec=(.)
+            dir="${WORKING_DIR#./}"; dir="${dir%/}"
+            [[ "$dir" == "." ]] && dir=""
+            if [[ -n "$dir" && ! -d "$dir" ]]; then
+              echo "::error::working-dir '$WORKING_DIR' isn't a folder in the repository." >&2
+              exit 1
+            fi
+            read -r -a excludes <<<"$EXCLUDE_PATHS"
+            for path in "${excludes[@]}"; do pathspec+=(":(exclude)$path"); done
+            # Run from inside working-dir rather than archiving HEAD:<dir>:
+            # git archive then stores paths relative to that folder and still
+            # applies export-ignore rules from the root .gitattributes.
+            (cd "${dir:-.}" && git archive --format=zip -o "$zip" HEAD -- "${pathspec[@]}")
+            sha="$(git rev-parse HEAD)"
+            echo "Source: ${sha:0:7}${dir:+ ($dir)} ($(du -h "$zip" | cut -f1))"
+            if (( $(stat -c %s "$zip") >= 100 * 1024 * 1024 )); then
+              echo "::error::The source zip is over the platform's 100 MB limit." >&2
+              exit 1
+            fi
+
+            # ZIP uploads are refused while the app is connected to a GitHub
+            # repository.
+            if ! import="$(api POST "/apps/$app_id/imports" \
+              -H "Idempotency-Key: $(cat /proc/sys/kernel/random/uuid)" \
+              -F "file=@$zip;type=application/zip")"; then
+              echo "::error::Upload refused. If the app is connected to GitHub in the hosting panel, disconnect it there: ZIP uploads only work once Git sync is off." >&2
+              exit 1
+            fi
+            import_id="$(extract_id importId <<<"$import")"
+            if [[ -z "$import_id" ]]; then
+              echo "::error::Couldn't find the import id in the upload response:" >&2
+              echo "$import" >&2
+              exit 1
+            fi
+            output import-id "$import_id"
+            wait_for "/apps/$app_id/imports/$import_id" "Preview update"
+            output deployed-sha "$sha"
+            echo "| Preview | ${sha:0:7} uploaded |" >>"$GITHUB_STEP_SUMMARY"
+          }
+
+          {
+            echo "### GoDaddy Node.js deploy"
+            echo
+            echo "| Step | Result |"
+            echo "| --- | --- |"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+          if [[ "$MODE" == "publish-preview" ]]; then
+            echo "Skipping the upload (publish-preview); publishing what is already in preview."
+          else
+            update_preview
+            if [[ "$MODE" == "preview" ]]; then
+              echo "Preview updated. Skipping publish (preview mode)."
+              exit 0
+            fi
+          fi
+
+          # 3. Publish to live.
+          deployment="$(api POST "/apps/$app_id/deployments" \
+            -H "Content-Type: application/json" \
+            -H "Idempotency-Key: $(cat /proc/sys/kernel/random/uuid)" \
+            -d '{}')"
+          deployment_id="$(extract_id deploymentId <<<"$deployment")"
+          if [[ -z "$deployment_id" ]]; then
+            echo "::error::Couldn't find the deployment id in the publish response:" >&2
+            echo "$deployment" >&2
+            exit 1
+          fi
+          output deployment-id "$deployment_id"
+          wait_for "/apps/$app_id/deployments/$deployment_id" "Publish to live"
+          output published true
+          echo "| Live | preview published |" >>"$GITHUB_STEP_SUMMARY"
+
+          # 4. Report the live environment's state. Best effort: a failure here
+          #    shouldn't mark a finished deploy as failed.
+          { api GET "/apps/$app_id/status" 2>/dev/null | jq '{status, variants}'; } || echo "Couldn't read the app status."
+          echo "Published preview to live."
