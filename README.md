@@ -79,7 +79,7 @@ Pass the secret **by name** as shown, not with `secrets: inherit`, so the workfl
 | `working-dir` | `.` | Folder to deploy, relative to the repository root, for apps that aren't at the root. |
 | `exclude-paths` | `.github .claude` | Space-separated paths, relative to `working-dir`, left out of the zip. |
 | `timeout` | `40` | Job timeout, in minutes. |
-| `concurrency-group` | per repository, environment and app | Concurrency group for the deploy job. See [Concurrency](#concurrency). |
+| `concurrency-group` | per repository and `app-id` | Concurrency group for the deploy job. See [Concurrency](#concurrency). |
 
 ### Secrets
 
@@ -99,7 +99,7 @@ Pass the secret **by name** as shown, not with `secrets: inherit`, so the workfl
 
 ### Concurrency
 
-The deploy job sets its own concurrency group, so two deploys to the same app queue instead of racing to upload to preview. In-progress runs are never cancelled. The default group is built from the repository, the environment and the app ID, so different apps don't block each other.
+The deploy job sets its own concurrency group, so two deploys to the same app queue instead of racing to upload to preview. In-progress runs are never cancelled. The default group is built from the repository and the `app-id` input as written (empty counts as its own value), so different apps don't block each other. It doesn't depend on the environment, so two environments that deploy to the same app still share it. It can't see that two different values point at the same app: if one workflow leaves `app-id` empty and another sets it, or two repositories deploy to the same app, give them all the same `concurrency-group`.
 
 Set `concurrency-group` to share one lock with other workflows (for example, a database migration job). Don't also give the calling job a concurrency group with the same name, or the two will block each other.
 

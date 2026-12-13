@@ -45,7 +45,7 @@ on:
         type: number
         default: 40
       concurrency-group:
-        description: "Concurrency group for the deploy job. Defaults to one group per repository, environment and app, so deploys to the same app queue instead of racing. Don't reuse this name for a concurrency group in the calling workflow."
+        description: "Concurrency group for the deploy job. Defaults to one group per repository and app-id input, so deploys to the same app queue instead of racing. Set the same value in every workflow (or repository) that deploys to one app. Don't reuse this name for a concurrency group in the calling workflow."
         type: string
         default: ""
     secrets:
@@ -79,7 +79,7 @@ jobs:
     permissions:
       contents: read
     concurrency:
-      group: ${{ inputs.concurrency-group || format('gd-nodejs-deploy-{0}-{1}-{2}', github.repository, inputs.environment, inputs.app-id) }}
+      group: ${{ inputs.concurrency-group || format('gd-nodejs-deploy-{0}-{1}', github.repository, inputs.app-id || 'auto') }}
       cancel-in-progress: false
     timeout-minutes: ${{ inputs.timeout }}
     outputs:
