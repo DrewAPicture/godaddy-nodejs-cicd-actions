@@ -45,7 +45,7 @@ on:
         type: number
         default: 40
       concurrency-group:
-        description: "Concurrency group for the deploy job. Defaults to one group per repository and app-id input, so deploys to the same app queue instead of racing. Set the same value in every workflow (or repository) that deploys to one app. Don't reuse this name for a concurrency group in the calling workflow."
+        description: "Concurrency group for the deploy job. Defaults to one group per repository and app-id input, so deploys to the same app queue instead of racing. Set the same value in every workflow of this repository that deploys to one app (GitHub concurrency groups don't reach across repositories). Don't reuse this name for a concurrency group in the calling workflow."
         type: string
         default: ""
     secrets:
@@ -267,13 +267,20 @@ jobs:
           #    includes tracked files, so .env and node_modules never go in;
           #    the platform runs npm install itself.
           update_preview() {
-            local zip="$workdir/source.zip" import import_id dir tree sha
+            local zip="$workdir/source.zip" import import_id dir sha
             local -a pathspec=(.)
             dir="${WORKING_DIR#./}"; dir="${dir%/}"
-            if [[ -z "$dir" || "$dir" == "." ]]; then tree="HEAD"; else tree="HEAD:$dir"; fi
+            [[ "$dir" == "." ]] && dir=""
+            if [[ -n "$dir" && ! -d "$dir" ]]; then
+              echo "::error::working-dir '$WORKING_DIR' isn't a folder in the repository." >&2
+              exit 1
+            fi
             read -r -a excludes <<<"$EXCLUDE_PATHS"
             for path in "${excludes[@]}"; do pathspec+=(":(exclude)$path"); done
-            git archive --format=zip -o "$zip" "$tree" -- "${pathspec[@]}"
+            # Run from inside working-dir rather than archiving HEAD:<dir>:
+            # git archive then stores paths relative to that folder and still
+            # applies export-ignore rules from the root .gitattributes.
+            (cd "${dir:-.}" && git archive --format=zip -o "$zip" HEAD -- "${pathspec[@]}")
             sha="$(git rev-parse HEAD)"
             echo "Source: ${sha:0:7}${dir:+ ($dir)} ($(du -h "$zip" | cut -f1))"
             if (( $(stat -c %s "$zip") >= 100 * 1024 * 1024 )); then
