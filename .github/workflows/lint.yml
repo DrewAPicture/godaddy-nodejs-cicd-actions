@@ -1,0 +1,30 @@
+name: Lint
+
+# Checks the workflows with actionlint, which also runs shellcheck over every
+# run: block.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  actionlint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install actionlint and shellcheck
+        run: |
+          python3 -m venv "$RUNNER_TEMP/lint"
+          "$RUNNER_TEMP/lint/bin/pip" install --quiet actionlint-py==1.7.12.25 shellcheck-py==0.11.0.1
+          echo "$RUNNER_TEMP/lint/bin" >>"$GITHUB_PATH"
+
+      - name: Run actionlint
+        run: actionlint -color -shellcheck "$(command -v shellcheck)"
